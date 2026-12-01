@@ -22,14 +22,22 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import random
 import re
+import sys
 from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
 
-from gga.protocol import Action, Observation, ToolSpec
+from gga.protocol import NAMED_KEYS, Action, Observation, ToolSpec
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # planner.py sits beside this file
+try:
+    from planner import make_planner
+except Exception:                         # no planner module: the reflex layer plays alone
+    make_planner = None
 
 TICK_S = 0.2
 SMALL = (160, 100)          # analysis resolution (w, h)
@@ -237,8 +245,17 @@ class Plan:
     """What a slow planner may set; the reflex layer reads it every step."""
     move: tuple[str, ...] | None = None      # direction keys to prefer
     hold: tuple[str, ...] = ()               # keys to keep held (fire, run)
-    click: tuple[int, int] | None = None     # a target to click next
+    click: tuple[int, int] | None = None     # a target to click next (consumed)
     mode: str | None = None                  # "keys" | "mouse" | "taps"
+    goal: tuple[int, int] | None = None      # where the player should head (game pixels)
+
+
+ADVICE_MAX_AGE_S = 8.0      # older model advice is ignored
+GOAL_PULL = 1.5             # how strongly a goal outweighs visit counts in the grid walk
+
+
+def valid_key(k: str) -> bool:
+    return len(k) == 1 and k.isprintable() or k in NAMED_KEYS
 
 
 # --------------------------------------------------------------------------- the agent
@@ -382,6 +399,13 @@ class Agent:
         self.g: GameState | None = None
         self.last_elapsed = float("inf")
         self.plan = Plan()
+        self.planner = None
+        self._advice_at = None               # the advice already applied
+        if make_planner is not None:
+            try:
+                self.planner = make_planner()
+            except Exception as exc:           # no GPU, no weights, a load error: play without it
+                print(f"agent: planner unavailable ({type(exc).__name__}: {exc})", flush=True)
 
     # -- bookkeeping ---------------------------------------------------------
     def _new_game(self, obs: Observation) -> None:
@@ -391,6 +415,8 @@ class Agent:
         w, h = int(info.get("width", 1600)), int(info.get("height", 1000))
         self.g = GameState(brief=parse_brief(info), rng=random.Random(seed), w=w, h=h)
         self.plan = Plan()               # the opener is queued on the game's first step
+        if self.planner:
+            self.planner.new_game()
 
     def _opener(self, jpeg: bytes | None = None) -> list[Action]:
         g = self.g
@@ -493,6 +519,7 @@ class Agent:
         self._credit_keys(change)
         if g.turn == 1:
             g.queue = self._opener(obs.image)
+        self._consult(obs)
 
         # 1. queued actions (opener, unstick): one per step, then let them show
         if g.queue:
@@ -518,6 +545,49 @@ class Agent:
             return Action("skip", {}, {"phase": "play"})
 
         return self._play(obs, gray, change, mc)
+
+    # -- the slow layer ------------------------------------------------------
+    def _context(self) -> str:
+        """What the reflex layer knows, for the model's prompt (0-999 coordinates)."""
+        g, parts = self.g, []
+        if g.avatar is not None:
+            x = round(g.avatar[0] * MID_DIV * 999 / max(1, g.w - 1))
+            y = round(g.avatar[1] * MID_DIV * 999 / max(1, g.h - 1))
+            parts.append(f"The controller tracks the player at ({x}, {y}).")
+        if g.still_s >= 1.0:
+            parts.append(f"The screen has not changed for {g.still_s:.0f} s.")
+        return " ".join(parts)
+
+    def _consult(self, obs: Observation) -> None:
+        """Offer this frame to the planner (taken only when it is idle) and fold its newest
+        advice into the plan. A menu click is acted on only while the screen is still or
+        its layout steady, so a wrong "menu" reading cannot interrupt play."""
+        if not self.planner:
+            return
+        g, b = self.g, self.g.brief
+        self.planner.submit(obs.image, obs.info or {}, self._context())
+        advice, age = self.planner.latest()
+        if advice is None or age > ADVICE_MAX_AGE_S:
+            self.plan.goal, self.plan.hold = None, ()
+            return
+        playing = advice.screen == "playing"
+        self.plan.goal = advice.goal if playing else None
+        self.plan.hold = tuple(
+            k for k in advice.keys
+            if valid_key(k) and k not in b.start_keys and k not in b.move
+            and k not in ("Escape", "Tab") and not (len(k) > 1 and k[0] == "F" and k[1:].isdigit())
+        )[:2] if playing else ()
+        if advice.at == self._advice_at:
+            return
+        self._advice_at = advice.at                # new advice: its click is used once
+        if advice.click is None:
+            return
+        if not playing and (g.still_s >= 0.4 or g.layout_s >= 1.0):
+            x, y = advice.click
+            g.queue = [Action("click", {"x": clamp(x, g.w), "y": clamp(y, g.h)})] + g.queue
+            g.phase = "advice"
+        elif playing and (b.mouse_play or b.click_start or not b.move):
+            self.plan.click = advice.click
 
     def step_queue(self) -> Action:
         """One queued action per step, so each one's effect shows before the next."""
@@ -651,9 +721,21 @@ class Agent:
         options = [d for d in range(len(deltas)) if g.blocked.get((g.pos, d), 0) < 2] \
             or list(range(len(deltas)))
 
+        # the planner's goal pulls the walk toward it (needs the avatar's screen position)
+        pull = None
+        if self.plan.goal and g.avatar is not None:
+            vx = self.plan.goal[0] - g.avatar[0] * MID_DIV
+            vy = self.plan.goal[1] - g.avatar[1] * MID_DIV
+            dist = (vx * vx + vy * vy) ** 0.5
+            if dist > max(g.step_px, 4) * MID_DIV / 2:   # not there yet
+                pull = (vx / dist, vy / dist)
+
         def cost(d: int) -> float:
             nxt = (g.pos[0] + deltas[d][0], g.pos[1] + deltas[d][1])
-            return g.visits.get(nxt, 0) + (0.0 if d == g.direction else 0.3) + rng.random() * 0.2
+            c = g.visits.get(nxt, 0) + (0.0 if d == g.direction else 0.3) + rng.random() * 0.2
+            if pull:
+                c -= GOAL_PULL * (deltas[d][0] * pull[0] + deltas[d][1] * pull[1])
+            return c
 
         d = min(options, key=cost)
         g.direction, g.last_tap, g.tap_turn = d, d, g.turn
@@ -673,6 +755,8 @@ class Agent:
             if self.plan.click:
                 x, y = self.plan.click
                 self.plan.click = None
+            elif self.plan.goal and rng.random() < 0.5:
+                x, y = self.plan.goal
             else:
                 pts = salient_points(gray, g.w, g.h, k=10)
                 if mc and rng.random() < 0.4:

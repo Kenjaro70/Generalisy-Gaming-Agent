@@ -4,6 +4,7 @@
 #   scripts/submit.sh "what changed"          # push + run + submit (uses 1 daily submission)
 #   scripts/submit.sh --push-only             # push + run, no submission
 #   scripts/submit.sh --status                # list this competition's submissions
+#   NB=gemma scripts/submit.sh --push-only    # the Gemma planner notebook (GPU) instead
 #
 # Auth: a proxy that injects the Kaggle token for www.kaggle.com, or KAGGLE_API_TOKEN.
 # (The kaggle CLI checks its token in the request body, which a header-injecting proxy
@@ -22,17 +23,20 @@ if [[ "${1:-}" == "--status" ]]; then
   rpc ListSubmissions "{\"competitionName\":\"$COMP\"}"; echo; exit
 fi
 
-python3 "$ROOT/scripts/build_notebook.py"
-ID=$(python3 -c "import json;print(json.load(open('$ROOT/notebooks/submission/kernel-metadata.json'))['id'])")
+NB="${NB:-submission}"
+python3 "$ROOT/scripts/build_notebook.py" $([[ "$NB" == gemma ]] && echo --gemma)
+DIR="$ROOT/notebooks/$NB"
+ID=$(python3 -c "import json;print(json.load(open('$DIR/kernel-metadata.json'))['id'])")
 OWNER=${ID%/*}; SLUG=${ID#*/}
-[[ "$OWNER" == YOUR_KAGGLE_USERNAME ]] && { echo "set id in notebooks/submission/kernel-metadata.json"; exit 1; }
+[[ "$OWNER" == YOUR_KAGGLE_USERNAME ]] && { echo "set id in $DIR/kernel-metadata.json"; exit 1; }
 
-body=$(python3 - "$ROOT" <<'EOF'
+body=$(python3 - "$DIR" <<'EOF'
 import json, sys
-root = sys.argv[1]
-m = json.load(open(f"{root}/notebooks/submission/kernel-metadata.json"))
-print(json.dumps({"slug": m["id"], "newTitle": m["title"],
-                  "text": open(f"{root}/notebooks/submission/{m['code_file']}").read(),
+d = sys.argv[1]
+m = json.load(open(f"{d}/kernel-metadata.json"))
+extra = {"machineShape": m["machine_shape"]} if m.get("machine_shape") else {}
+print(json.dumps({**extra, "slug": m["id"], "newTitle": m["title"],
+                  "text": open(f"{d}/{m['code_file']}").read(),
                   "language": "python", "kernelType": "notebook", "isPrivate": m["is_private"],
                   "enableGpu": m["enable_gpu"], "enableInternet": m["enable_internet"],
                   "competitionDataSources": m["competition_sources"],
