@@ -1,0 +1,19 @@
+{
+  "id": "kennethroth/gga-agent-gemma",
+  "title": "GGA Agent Gemma",
+  "code_file": "gga-agent-gemma.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": false,
+  "competition_sources": [
+    "generalist-gaming-agent"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "model_sources": [
+    "google/gemma-4/Other/gemma-4-31b-it-qat-w4a16-ct/2"
+  ],
+  "machine_shape": "NvidiaRtxPro6000"
+}
