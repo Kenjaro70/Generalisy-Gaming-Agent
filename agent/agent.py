@@ -277,6 +277,7 @@ class GameState:
     # the avatar on screen (1/MID_DIV pixel coordinates), once two moves agree on it
     avatar: tuple[float, float] | None = None
     cand: tuple[float, float] | None = None
+    cand_links: int = 0              # consecutive moves that agree on the candidate
     step_px: int = 0
     misses: int = 0
 
@@ -289,6 +290,9 @@ NEW_SCREEN_FRAC = 0.25      # this share of the play area changing at once: a ne
 
 MID_DIV = 4                 # moves are judged at 1/4 resolution (a 32 px tile is 8 px)
 MOVE_MIN_PX = 6             # matched pixels for "something moved this way"
+TAP_MAX_WAIT = 8            # steps to wait for a tap's move to finish (1.6 s), if never still
+CALM_FRAC = 0.015           # locate the avatar only when at most this share of the play
+                            # area changed (not during intro animations or level changes)
 
 
 def mid_gray(jpeg: bytes) -> np.ndarray:
@@ -530,7 +534,7 @@ class Agent:
         g = self.g
         g.pos, g.visits, g.blocked, g.last_tap = (0, 0), {}, {}, None
         g.avatar = g.cand = None
-        g.misses = 0
+        g.misses = g.cand_links = 0
 
     def _judge_tap(self, cur_mid: np.ndarray, dx: int, dy: int) -> bool:
         """Did our tap move us? Only motion along the pressed direction counts, and once
@@ -548,7 +552,7 @@ class Agent:
             g.misses += 1
             if g.misses >= 6:
                 g.avatar = g.cand = None
-                g.misses = 0
+                g.misses = g.cand_links = 0
             return False
         n, m, k = forward_matches(a, b, dx, dy)
         if m is None:
@@ -558,11 +562,16 @@ class Agent:
         c = densest_cluster(m, k)
         if c is None or c[2] < MOVE_MIN_PX:
             return False
+        calm = changed_mask(a, b).sum() <= CALM_FRAC * play_area_size(a)
         dest = (c[0] + k * dx, c[1] + k * dy)
-        if g.cand is not None and abs(c[0] - g.cand[0]) <= 2 * k + 2 \
+        if calm and g.cand is not None and abs(c[0] - g.cand[0]) <= 2 * k + 2 \
                 and abs(c[1] - g.cand[1]) <= 2 * k + 2:
-            g.avatar, g.step_px = dest, k       # two moves in a row agree: this is us
-        g.cand = dest
+            g.cand_links += 1
+            if g.cand_links >= 2:                # three moves in a row agree: this is us
+                g.avatar, g.step_px = dest, k
+        else:
+            g.cand_links = 0
+        g.cand = dest if calm else None
         return True
 
     def _avatar_moved(self, a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> bool:
@@ -599,18 +608,22 @@ class Agent:
         n, _, _ = forward_matches(a, b, -dx, -dy)
         return n >= 0.1 * play_area_size(a)
 
-    def _tap_explore(self, gray: np.ndarray, jpeg: bytes, move: tuple[str, ...]) -> Action:
+    def _tap_explore(self, gray: np.ndarray, jpeg: bytes, move: tuple[str, ...],
+                     change: int) -> Action:
         """Self-avoiding exploration for step-per-press games.
 
         Dead reckoning: a tap that moved the avatar (see _judge_tap) moved us one cell;
         one that did not bumped a wall. Each tap heads for the least visited neighbour
-        (ties: keep going straight). A reply's effect only shows one grid point after
-        the point it lands on, so wait a step before judging."""
+        (ties: keep going straight). After a tap, wait until the screen is still again
+        (at least two steps: a reply shows one grid point after the one it lands on;
+        at most TAP_MAX_WAIT) and judge the whole move then. Pressing again sooner
+        queues presses in some games and is ignored mid-animation in others."""
         g, b, rng = self.g, self.g.brief, self.g.rng
         deltas = GRID_DELTAS[:len(move)] if len(move) == 4 else ((-1, 0), (1, 0))
         cur_mid = mid_gray(jpeg)
         if g.last_tap is not None:
-            if g.turn - g.tap_turn < 2:
+            waited = g.turn - g.tap_turn
+            if waited < 2 or (change > STILL_PX and waited < TAP_MAX_WAIT):
                 return Action("skip", {}, {"phase": "play", "kind": "tap-wait"})
             d = g.last_tap
             if play_area_px(g.tap_ref, gray) >= NEW_SCREEN_FRAC * play_area_size(gray):
@@ -673,7 +686,7 @@ class Agent:
 
         # tap games: one step per press, explored as a grid
         if b.taps or self.plan.mode == "taps":
-            return self._tap_explore(gray, obs.image, move)
+            return self._tap_explore(gray, obs.image, move, change)
 
         # real-time key games: hold a direction (plus fire) for a short burst
         if g.dir_turns <= 0 or rng.random() < 0.1:

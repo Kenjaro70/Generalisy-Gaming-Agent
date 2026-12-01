@@ -111,6 +111,7 @@ class GridWorld:
         self.rng = __import__("random").Random(1)
         self.enemies = [(2 + 3 * i, 1 + 2 * i) for i in range(enemies)]
         self.bumped = False
+        self.history = [self.pos]      # the player's cell after each arrow press
 
     def frame(self) -> bytes:
         im = Image.new("RGB", (1600, 1000), (40, 40, 60))
@@ -142,6 +143,8 @@ class GridWorld:
         if not self.bumped:
             self.pos = (nx, ny)
             self.visited.add(self.pos)
+        if (dx, dy) != (0, 0):
+            self.history.append(self.pos)
         moved = []
         for ex, ey in self.enemies:
             mx, my = self.rng.choice([(0, -1), (0, 1), (-1, 0), (1, 0)])
@@ -173,9 +176,10 @@ def _explore(world):
     agent, acts = play(info, world.step, 400)
     taps = [a for a in acts if a.meta.get("kind") == "tap"]
     moves = len(world.visited)
-    # dead reckoning matches the true displacement
-    start = (10, 6)
-    assert agent.g.pos == (world.pos[0] - start[0], world.pos[1] - start[1]), (agent.g.pos, world.pos)
+    # dead reckoning matches the true displacement as of the last tap the agent judged
+    judged = len(taps) - (agent.g.last_tap is not None)
+    (x0, y0), (x, y) = world.history[0], world.history[judged]
+    assert agent.g.pos == (x - x0, y - y0), (agent.g.pos, (x - x0, y - y0))
     # self-avoiding: most taps reach a new cell (a random walk revisits far more)
     assert moves >= 0.6 * len(taps), (moves, len(taps))
     assert not [a for a in acts if a.meta.get("phase") == "unstick"]
