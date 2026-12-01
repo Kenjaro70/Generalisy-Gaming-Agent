@@ -564,15 +564,21 @@ class Agent:
             return False
         calm = changed_mask(a, b).sum() <= CALM_FRAC * play_area_size(a)
         dest = (c[0] + k * dx, c[1] + k * dy)
-        if calm and g.cand is not None and abs(c[0] - g.cand[0]) <= 2 * k + 2 \
-                and abs(c[1] - g.cand[1]) <= 2 * k + 2:
-            g.cand_links += 1
+        if not calm:
+            g.cand, g.cand_links = None, 0
+            return True                          # a busy screen: no better guess than "moved"
+        if g.cand is None:
+            g.cand, g.cand_links = dest, 0       # a first trail to follow
+            return True
+        if abs(c[0] - g.cand[0]) <= 2 * k + 2 and abs(c[1] - g.cand[1]) <= 2 * k + 2:
+            g.cand, g.cand_links = dest, g.cand_links + 1
             if g.cand_links >= 2:                # three moves in a row agree: this is us
                 g.avatar, g.step_px = dest, k
-        else:
-            g.cand_links = 0
-        g.cand = dest if calm else None
-        return True
+            return True
+        # motion off the trail (a flower, an enemy) is not ours: count a bump, so a wall
+        # gets marked instead of being pushed forever; follow the new trail from here
+        g.cand, g.cand_links = dest, 0
+        return False
 
     def _avatar_moved(self, a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> bool:
         """Did the located avatar step along (dx, dy)? Its moved pixels sit at its old
