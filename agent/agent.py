@@ -256,7 +256,6 @@ class GameState:
     unsticks: int = 0
     direction: int = 0
     dir_turns: int = 0
-    no_effect: int = 0
     click_i: int = 0
     restarts: int = 0
     layout_ref: np.ndarray | None = None
@@ -267,9 +266,33 @@ class GameState:
     key_i: int = 0                   # rotation through start/restart keys
     pending_key: str | None = None   # an unstick key whose effect we are waiting to see
     pending_s: float = 0.0
+    # grid exploration (tap games): dead-reckoned position, visit counts, bumped walls
+    pos: tuple[int, int] = (0, 0)
+    visits: dict[tuple[int, int], int] = field(default_factory=dict)
+    blocked: dict[tuple[tuple[int, int], int], int] = field(default_factory=dict)
+    last_tap: int | None = None
+    tap_turn: int = 0
+    tap_ref: np.ndarray | None = None
 
 
 KEY_EFFECT_S = 2.4          # motion within this long after an unstick key credits that key
+GRID_DELTAS = ((0, -1), (0, 1), (-1, 0), (1, 0))   # up, down, left, right (the order of ARROWS)
+HUD_FRAC = 0.08             # top and bottom bands left out of "did we move" (score, battery)
+NEW_SCREEN_FRAC = 0.25      # this share of the play area changing at once: a new level/screen
+
+
+def play_area_size(gray: np.ndarray) -> int:
+    band = int(gray.shape[0] * HUD_FRAC)
+    return (gray.shape[0] - 2 * band) * gray.shape[1]
+
+
+def play_area_px(a: np.ndarray | None, b: np.ndarray | None) -> int:
+    """Changed pixels outside the HUD bands: counters there change on every key press,
+    even a press that bumps a wall."""
+    if a is None or b is None:
+        return 0
+    band = int(a.shape[0] * HUD_FRAC)
+    return changed_px(a[band:a.shape[0] - band], b[band:b.shape[0] - band])
 
 
 def screen_key(layout: np.ndarray) -> bytes:
@@ -317,6 +340,8 @@ class Agent:
         g.unsticks += 1
         if g.pending_key is not None:            # the last key brought no motion: it failed
             self._key_failed()
+        if keys_too:
+            self._reset_map()                     # a restart begins a fresh map
         if keys_too and g.good_key:
             g.pending_key, g.pending_s = g.good_key, 0.0
             return [Action("press_key", {"key": g.good_key})]
@@ -427,6 +452,50 @@ class Agent:
             g.still_s = 0.0
         return act
 
+    # -- grid exploration ----------------------------------------------------
+    def _reset_map(self) -> None:
+        g = self.g
+        g.pos, g.visits, g.blocked, g.last_tap = (0, 0), {}, {}, None
+
+    def _tap_explore(self, gray: np.ndarray, move: tuple[str, ...]) -> Action:
+        """Self-avoiding exploration for step-per-press games.
+
+        Dead reckoning: a tap whose effect shows in the play area moved us one cell;
+        one that changed nothing there bumped a wall. Each tap heads for the least
+        visited neighbour (ties: keep going straight). A reply's effect only shows
+        one grid point after the point it lands on, so wait a step before judging."""
+        g, b, rng = self.g, self.g.brief, self.g.rng
+        deltas = GRID_DELTAS[:len(move)] if len(move) == 4 else ((-1, 0), (1, 0))
+        if g.last_tap is not None:
+            if g.turn - g.tap_turn < 2:
+                return Action("skip", {}, {"phase": "play", "kind": "tap-wait"})
+            moved = play_area_px(g.tap_ref, gray)
+            d = g.last_tap
+            if moved >= NEW_SCREEN_FRAC * play_area_size(gray):
+                self._reset_map()                 # a new level or screen: a fresh map
+            elif moved > STILL_PX:
+                g.pos = (g.pos[0] + deltas[d][0], g.pos[1] + deltas[d][1])
+                g.layout_s = 0.0                  # the game answers our moves: not a menu
+            else:
+                g.blocked[(g.pos, d)] = g.blocked.get((g.pos, d), 0) + 1
+            g.last_tap = None
+        g.visits[g.pos] = g.visits.get(g.pos, 0) + 1
+        if b.action_keys and rng.random() < 0.03:  # now and then try the game's other keys
+            return Action("press_key", {"key": rng.choice(b.action_keys), "hold_ms": 60},
+                          {"phase": "play", "kind": "tap-key"})
+        # a bump can be a tap the game ignored (mid-animation): a wall needs two
+        options = [d for d in range(len(deltas)) if g.blocked.get((g.pos, d), 0) < 2] \
+            or list(range(len(deltas)))
+
+        def cost(d: int) -> float:
+            nxt = (g.pos[0] + deltas[d][0], g.pos[1] + deltas[d][1])
+            return g.visits.get(nxt, 0) + (0.0 if d == g.direction else 0.3) + rng.random() * 0.2
+
+        d = min(options, key=cost)
+        g.direction, g.last_tap, g.tap_turn, g.tap_ref = d, d, g.turn, gray
+        return Action("press_key", {"key": move[d], "hold_ms": 60},
+                      {"phase": "play", "kind": "tap", "pos": list(g.pos)})
+
     # -- play policy ---------------------------------------------------------
     def _play(self, obs: Observation, gray: np.ndarray, change: int,
               mc: tuple[int, int] | None) -> Action:
@@ -458,21 +527,9 @@ class Agent:
         if not move:
             move = ARROWS
 
-        # tap games: one step per press; change direction when a step does nothing
+        # tap games: one step per press, explored as a grid
         if b.taps or self.plan.mode == "taps":
-            if change <= STILL_PX:
-                g.no_effect += 1
-            else:
-                g.no_effect = 0
-            if g.no_effect >= 1 or g.dir_turns <= 0 or rng.random() < 0.15:
-                g.direction = rng.randrange(len(move))
-                g.dir_turns = rng.randint(3, 8)
-                g.no_effect = 0
-            g.dir_turns -= 1
-            key = move[g.direction]
-            if b.action_keys and rng.random() < 0.05:
-                key = rng.choice(b.action_keys)
-            return Action("press_key", {"key": key, "hold_ms": 60}, {"phase": "play", "kind": "tap"})
+            return self._tap_explore(gray, move)
 
         # real-time key games: hold a direction (plus fire) for a short burst
         if g.dir_turns <= 0 or rng.random() < 0.1:

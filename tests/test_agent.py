@@ -94,6 +94,68 @@ def test_layout_stuck_without_targets_presses_nothing():
     assert not [a for a in acts if a.meta.get("phase") == "unstick" and a.tool == "press_key"]
 
 
+class GridWorld:
+    """A room with a wall segment; arrow taps move a 32 px player one 64 px cell. A HUD
+    counter in the top band changes on every press (like a battery), and a reply shows
+    two observations later, as in the harness (it lands on the next grid point, whose
+    frame is drawn before it)."""
+    COLS, ROWS, CELL, X0, Y0 = 20, 12, 64, 160, 116
+
+    def __init__(self):
+        self.pos = (10, 6)
+        self.walls = {(7, y) for y in range(2, 10)}       # an interior wall
+        self.presses = 0
+        self.visited = {self.pos}
+        self.pending = [None]          # the reply to observation i shows in observation i + 2
+
+    def frame(self) -> bytes:
+        im = Image.new("RGB", (1600, 1000), (40, 40, 60))
+        d = ImageDraw.Draw(im)
+        d.text((20, 20), f"Battery: {50 - self.presses}", fill="white")
+        for wx, wy in self.walls:
+            d.rectangle((self.X0 + wx * 64, self.Y0 + wy * 64, self.X0 + wx * 64 + 63,
+                         self.Y0 + wy * 64 + 63), fill=(90, 120, 170))
+        x, y = self.pos
+        d.rectangle((self.X0 + x * 64 + 16, self.Y0 + y * 64 + 16, self.X0 + x * 64 + 47,
+                     self.Y0 + y * 64 + 47), fill=(240, 220, 60))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG")
+        return buf.getvalue()
+
+    def apply(self, act):
+        if act is None or act.tool != "press_key":
+            return
+        self.presses += 1
+        dx, dy = {"ArrowUp": (0, -1), "ArrowDown": (0, 1), "ArrowLeft": (-1, 0),
+                  "ArrowRight": (1, 0)}.get(act.params["key"], (0, 0))
+        nx, ny = self.pos[0] + dx, self.pos[1] + dy
+        if 0 <= nx < self.COLS and 0 <= ny < self.ROWS and (nx, ny) not in self.walls:
+            self.pos = (nx, ny)
+            self.visited.add(self.pos)
+
+    def step(self, i, last):
+        # `last` answered observation i - 1; apply the answer to observation i - 2
+        self.apply(self.pending.pop(0))
+        self.pending.append(last)
+        return self.frame()
+
+
+def test_grid_exploration():
+    info = {"description": "Explore the dungeon.",
+            "controls": "Use the arrow keys for one grid step per press.",
+            "width": 1600, "height": 1000}
+    world = GridWorld()
+    agent, acts = play(info, world.step, 400)
+    taps = [a for a in acts if a.meta.get("kind") == "tap"]
+    moves = len(world.visited)
+    # dead reckoning matches the true displacement
+    start = (10, 6)
+    assert agent.g.pos == (world.pos[0] - start[0], world.pos[1] - start[1]), (agent.g.pos, world.pos)
+    # self-avoiding: most taps reach a new cell (a random walk revisits far more)
+    assert moves >= 0.6 * len(taps), (moves, len(taps))
+    assert not [a for a in acts if a.meta.get("phase") == "unstick"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
