@@ -17,6 +17,8 @@ the sample games.
 | `scripts/play.sh` | Plays sample games locally and prints the scores |
 | `scripts/build_notebook.py` | Generates the Kaggle submission notebook from `agent/agent.py` |
 | `notebooks/submission/` | The generated notebook and `kernel-metadata.json` |
+| `tests/` | Unit tests on saved frames and simulated games: `.venv/bin/python tests/test_agent.py` |
+| `tools/` | Diagnostics: Blarglike ground truth logged by a wrapper agent, and a tracker scorer |
 | `data/`, `.venv/` | Created by setup, git-ignored |
 
 ## Setup
@@ -44,9 +46,14 @@ What local scores cover:
 - `off_line`, `asteroid_capitalist` and `blarglike` are scored by our readers in
   `local_readers/`. Each reader hooks the game's own score variable.
 - `cavebots` is a WebAssembly build and is not scored locally.
-- Local builds lack the evaluation's game fixes and fixed seeds, and a slow CPU renders
-  the heavier games below real time (`speed` in the table). Use local scores to
+- Local builds lack the evaluation's game fixes and fixed seeds. Use local scores to
   compare agents, not to predict the leaderboard.
+- Games run on the harness's virtual clock (20 frames per virtual second), so game
+  behaviour is the same on a slow machine. A slow CPU only makes runs take longer in
+  wall-clock time (`speed` in the table), and a very slow run is cut short (`wall-capped`).
+- To analyse a run, log what you need from inside the agent (`Action.meta` lands in
+  `steps.jsonl`). The screen recording runs on wall-clock time, so frames cut from it
+  don't line up with game time on a slow machine.
 
 ## Submit
 
@@ -70,8 +77,17 @@ The current agent is the fast "reflex" layer of a planned two-speed agent:
    frozen for about 2.4 s (a menu, dialog or game over), it cycles restart keys and
    clicks on high-contrast spots.
 3. **Play:** short held-input `sequence` programs for real-time games (it replies
-   `skip` while one runs), single taps for grid games, and clicks on salient or moving
-   spots for mouse games.
+   `skip` while one runs), and clicks on salient or moving spots for mouse games.
+   Menus are handled by clicking boxed buttons top-first and remembering which key
+   restarts the game.
+4. **Grid games** (one step per key press) are explored without revisiting cells:
+   - It locates its own avatar as the thing that moves along each pressed direction,
+     locking on once consecutive moves agree.
+   - It judges every tap by whether the avatar moved, waiting for the screen to settle.
+   - It dead-reckons a map of visited cells and walls, and always heads for the
+     least-visited neighbour.
+   - On Blarglike, measured against ground truth (`tools/`), 95% of taps are judged
+     correctly, and the locked avatar estimate stays within 30 px of the robot.
 
 The next layer is a vision-language model planner on the Kaggle GPU that steers the
 reflex layer through `Agent.plan` and never blocks a step.
@@ -81,12 +97,17 @@ reflex layer through `Agent.plan` and never blocks a step.
 Each sample game was played for 2 minutes (`scripts/play.sh all 2`) on a 4-CPU machine with
 no GPU. Scores are 0–1 against the human baseline.
 
-| Game | Organizers' template | Agent v1 | Agent v2 |
-|---|---|---|---|
-| asteroid_capitalist | 0.000 (never leaves the menu) | 0.179 | 0.247 |
-| off_line | 0.004 | 0.041 | 0.060 |
-| blarglike | 0.000 | 0.003 | 0.003 |
-| cavebots | not scored | not scored (opened Settings) | not scored (in the battle) |
+| Game | Organizers' template | Agent v1 | Agent v2 | Agent v3 (grid explorer) |
+|---|---|---|---|---|
+| asteroid_capitalist | 0.000 (never leaves the menu) | 0.179 | 0.247 | (same as v2) |
+| off_line | 0.004 | 0.041 | 0.060 | (same as v2) |
+| blarglike | 0.000 | 0.003 | 0.003 | 0.001 |
+| cavebots | not scored | not scored (opened Settings) | not scored (in the battle) | (same as v2) |
+
+v3 changed only how grid games are played. On Blarglike it now moves where it means to,
+but the score stays near zero: it explores evenly instead of seeking nutrients and
+stairs. Knowing what to go for needs an understanding of the game, which is the job
+of the planned model layer.
 
 Local builds are not seeded, so scores vary between runs. A full game lasts 10 minutes,
 so these 2-minute scores understate a full run on the games that accumulate score.
