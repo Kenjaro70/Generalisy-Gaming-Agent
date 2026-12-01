@@ -572,7 +572,10 @@ class Agent:
             return True
         if abs(c[0] - g.cand[0]) <= 2 * k + 2 and abs(c[1] - g.cand[1]) <= 2 * k + 2:
             g.cand, g.cand_links = dest, g.cand_links + 1
-            if g.cand_links >= 2:                # three moves in a row agree: this is us
+            # three moves in a row agree: this is us (two, after a restart, when the step
+            # matches the one we locked on before: the tile size has not changed)
+            known = g.step_px and abs(k - g.step_px) <= 2
+            if g.cand_links >= (1 if known else 2):
                 g.avatar, g.step_px = dest, k
             return True
         # motion off the trail (a flower, an enemy) is not ours: count a bump, so a wall
