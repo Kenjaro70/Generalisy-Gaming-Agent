@@ -58,10 +58,13 @@ What local scores cover:
 ## Submit
 
 ```bash
-python scripts/build_notebook.py
-# set "id" in notebooks/submission/kernel-metadata.json to <your-username>/gga-agent, then:
-kaggle kernels push -p notebooks/submission
+scripts/submit.sh "what changed"   # build, push, wait for the run, submit (1 of 5 daily)
+scripts/submit.sh --push-only      # build, push and run only
+scripts/submit.sh --status         # list submissions
 ```
+
+The script calls Kaggle's REST API directly. The `kaggle` CLI checks its token inside the
+request body, which a header-injecting proxy cannot fill in.
 
 You can also upload `notebooks/submission/gga-agent.ipynb` by hand. Attach the
 competition data and turn internet off. Then **Save & Run All**, and **Submit** from
