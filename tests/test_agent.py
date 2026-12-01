@@ -101,12 +101,16 @@ class GridWorld:
     frame is drawn before it)."""
     COLS, ROWS, CELL, X0, Y0 = 20, 12, 64, 160, 116
 
-    def __init__(self):
+    def __init__(self, enemies: int = 0):
         self.pos = (10, 6)
         self.walls = {(7, y) for y in range(2, 10)}       # an interior wall
         self.presses = 0
         self.visited = {self.pos}
         self.pending = [None]          # the reply to observation i shows in observation i + 2
+        # enemies take a random step on every press, even one that bumps a wall (a turn)
+        self.rng = __import__("random").Random(1)
+        self.enemies = [(2 + 3 * i, 1 + 2 * i) for i in range(enemies)]
+        self.bumped = False
 
     def frame(self) -> bytes:
         im = Image.new("RGB", (1600, 1000), (40, 40, 60))
@@ -115,6 +119,11 @@ class GridWorld:
         for wx, wy in self.walls:
             d.rectangle((self.X0 + wx * 64, self.Y0 + wy * 64, self.X0 + wx * 64 + 63,
                          self.Y0 + wy * 64 + 63), fill=(90, 120, 170))
+        for ex, ey in self.enemies:
+            d.ellipse((self.X0 + ex * 64 + 12, self.Y0 + ey * 64 + 12, self.X0 + ex * 64 + 51,
+                       self.Y0 + ey * 64 + 51), fill=(230, 90, 110))
+        if self.bumped:                           # a message in the play area, as games do
+            d.text((40, 840), "Ooof! You've run into a wall!", fill="white")
         x, y = self.pos
         d.rectangle((self.X0 + x * 64 + 16, self.Y0 + y * 64 + 16, self.X0 + x * 64 + 47,
                      self.Y0 + y * 64 + 47), fill=(240, 220, 60))
@@ -129,9 +138,16 @@ class GridWorld:
         dx, dy = {"ArrowUp": (0, -1), "ArrowDown": (0, 1), "ArrowLeft": (-1, 0),
                   "ArrowRight": (1, 0)}.get(act.params["key"], (0, 0))
         nx, ny = self.pos[0] + dx, self.pos[1] + dy
-        if 0 <= nx < self.COLS and 0 <= ny < self.ROWS and (nx, ny) not in self.walls:
+        self.bumped = not (0 <= nx < self.COLS and 0 <= ny < self.ROWS and (nx, ny) not in self.walls)
+        if not self.bumped:
             self.pos = (nx, ny)
             self.visited.add(self.pos)
+        moved = []
+        for ex, ey in self.enemies:
+            mx, my = self.rng.choice([(0, -1), (0, 1), (-1, 0), (1, 0)])
+            ok = 0 <= ex + mx < self.COLS and 0 <= ey + my < self.ROWS
+            moved.append((ex + mx, ey + my) if ok else (ex, ey))
+        self.enemies = moved
 
     def step(self, i, last):
         # `last` answered observation i - 1; apply the answer to observation i - 2
@@ -141,10 +157,19 @@ class GridWorld:
 
 
 def test_grid_exploration():
+    _explore(GridWorld())
+
+
+def test_grid_exploration_with_enemies():
+    """Enemies step on every turn and a bump prints a message: only motion along the
+    pressed direction may count as our move (the run that hammered a wall for 60 s)."""
+    _explore(GridWorld(enemies=4))
+
+
+def _explore(world):
     info = {"description": "Explore the dungeon.",
             "controls": "Use the arrow keys for one grid step per press.",
             "width": 1600, "height": 1000}
-    world = GridWorld()
     agent, acts = play(info, world.step, 400)
     taps = [a for a in acts if a.meta.get("kind") == "tap"]
     moves = len(world.visited)

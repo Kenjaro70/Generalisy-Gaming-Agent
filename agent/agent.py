@@ -273,12 +273,85 @@ class GameState:
     last_tap: int | None = None
     tap_turn: int = 0
     tap_ref: np.ndarray | None = None
+    tap_ref_mid: np.ndarray | None = None
+    # the avatar on screen (1/MID_DIV pixel coordinates), once two moves agree on it
+    avatar: tuple[float, float] | None = None
+    cand: tuple[float, float] | None = None
+    step_px: int = 0
+    misses: int = 0
 
 
 KEY_EFFECT_S = 2.4          # motion within this long after an unstick key credits that key
 GRID_DELTAS = ((0, -1), (0, 1), (-1, 0), (1, 0))   # up, down, left, right (the order of ARROWS)
 HUD_FRAC = 0.08             # top and bottom bands left out of "did we move" (score, battery)
 NEW_SCREEN_FRAC = 0.25      # this share of the play area changing at once: a new level/screen
+
+
+MID_DIV = 4                 # moves are judged at 1/4 resolution (a 32 px tile is 8 px)
+MOVE_MIN_PX = 6             # matched pixels for "something moved this way"
+
+
+def mid_gray(jpeg: bytes) -> np.ndarray:
+    """The frame at 1/MID_DIV resolution, gray, for locating the avatar."""
+    img = Image.open(io.BytesIO(jpeg))
+    size = (max(1, img.width // MID_DIV), max(1, img.height // MID_DIV))
+    img.draft("L", size)
+    img = img.convert("L")
+    if img.size != size:
+        img = img.resize(size, Image.BILINEAR)
+    return np.asarray(img, dtype=np.int16)
+
+
+def changed_mask(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Pixels that changed between a and b, outside the HUD bands."""
+    H = a.shape[0]
+    band = int(H * HUD_FRAC)
+    changed = np.abs(a - b) > PIX_EPS
+    changed[:band] = changed[H - band:] = False
+    return changed
+
+
+def shifted_match(a: np.ndarray, b: np.ndarray, changed: np.ndarray, dx: int, dy: int,
+                  k: int) -> np.ndarray:
+    """Pixels p (in a's coordinates) whose content moved to p + k*(dx, dy): p changed, its
+    new position changed, and a's value at p reappears there in b."""
+    H, W = a.shape
+    sx, sy = k * dx, k * dy
+    src = (slice(max(0, -sy), H - max(0, sy)), slice(max(0, -sx), W - max(0, sx)))
+    dst = (slice(max(0, sy), H - max(0, -sy)), slice(max(0, sx), W - max(0, -sx)))
+    full = np.zeros_like(changed)
+    full[src] = changed[src] & changed[dst] & (np.abs(a[src] - b[dst]) <= PIX_EPS)
+    return full
+
+
+def forward_matches(a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> tuple[int, np.ndarray | None, int]:
+    """Where content moved k pixels along (dx, dy) between frames a and b, for the k that
+    explains the most pixels: (count, match mask in a's coordinates, k)."""
+    H, W = a.shape
+    changed = changed_mask(a, b)
+    if changed.sum() < MOVE_MIN_PX:
+        return 0, None, 0
+    best: tuple[int, np.ndarray | None, int] = (0, None, 0)
+    for k in range(1, max(4, min(W, H) // 8) + 1):
+        m = shifted_match(a, b, changed, dx, dy, k)
+        n = int(m.sum())
+        if n > best[0]:
+            best = (n, m, k)
+    return best
+
+
+def densest_cluster(mask: np.ndarray, block: int) -> tuple[float, float, int] | None:
+    """Centre (x, y) and size of the densest clump of True pixels (3x3 blocks)."""
+    ys, xs = np.nonzero(mask)
+    if not len(ys):
+        return None
+    block = max(2, block)
+    grid = np.zeros((mask.shape[0] // block + 3, mask.shape[1] // block + 3), dtype=np.int32)
+    np.add.at(grid, (ys // block + 1, xs // block + 1), 1)
+    near = sum(np.roll(np.roll(grid, i, 0), j, 1) for i in (-1, 0, 1) for j in (-1, 0, 1))
+    cy, cx = np.unravel_index(int(near.argmax()), near.shape)
+    keep = (np.abs(ys // block + 1 - cy) <= 1) & (np.abs(xs // block + 1 - cx) <= 1)
+    return float(xs[keep].mean()), float(ys[keep].mean()), int(keep.sum())
 
 
 def play_area_size(gray: np.ndarray) -> int:
@@ -456,24 +529,93 @@ class Agent:
     def _reset_map(self) -> None:
         g = self.g
         g.pos, g.visits, g.blocked, g.last_tap = (0, 0), {}, {}, None
+        g.avatar = g.cand = None
+        g.misses = 0
 
-    def _tap_explore(self, gray: np.ndarray, move: tuple[str, ...]) -> Action:
+    def _judge_tap(self, cur_mid: np.ndarray, dx: int, dy: int) -> bool:
+        """Did our tap move us? Only motion along the pressed direction counts, and once
+        the avatar is located, only near it: enemies that step on every turn, and
+        messages such as "you ran into a wall", must not count as our move."""
+        g = self.g
+        a, b = g.tap_ref_mid, cur_mid
+        if a is None or a.shape != b.shape:
+            return False
+        if g.avatar is not None and g.step_px:
+            if self._avatar_moved(a, b, dx, dy):
+                g.misses = 0
+                return True
+            # a bump. Many in a row: maybe we lost the avatar, so find it again
+            g.misses += 1
+            if g.misses >= 6:
+                g.avatar = g.cand = None
+                g.misses = 0
+            return False
+        n, m, k = forward_matches(a, b, dx, dy)
+        if m is None:
+            return False
+        if self._scrolled(a, b, dx, dy):
+            return True
+        c = densest_cluster(m, k)
+        if c is None or c[2] < MOVE_MIN_PX:
+            return False
+        dest = (c[0] + k * dx, c[1] + k * dy)
+        if g.cand is not None and abs(c[0] - g.cand[0]) <= 2 * k + 2 \
+                and abs(c[1] - g.cand[1]) <= 2 * k + 2:
+            g.avatar, g.step_px = dest, k       # two moves in a row agree: this is us
+        g.cand = dest
+        return True
+
+    def _avatar_moved(self, a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> bool:
+        """Did the located avatar step along (dx, dy)? Its moved pixels sit at its old
+        position: look there (half a step around it) for shifts up to a step, then a
+        little wider; accept the nearest clump. Anything further is a neighbour."""
+        g = self.g
+        ax, ay = g.avatar
+        s = g.step_px
+        changed = changed_mask(a, b)
+        ys_all, xs_all = np.nonzero(changed)
+        if len(ys_all) < MOVE_MIN_PX:
+            return False
+        for r in (max(s // 2, 4), max(s, 6)):
+            if not ((np.abs(xs_all - ax) <= r) & (np.abs(ys_all - ay) <= r)).sum():
+                continue
+            best_n, best_k, best_c = 0, 0, (ax, ay)
+            for k in range(max(1, s // 3), s + 3):
+                ys, xs = np.nonzero(shifted_match(a, b, changed, dx, dy, k))
+                near = (np.abs(xs - ax) <= r) & (np.abs(ys - ay) <= r)
+                if near.sum() > best_n:
+                    best_n, best_k = int(near.sum()), k
+                    best_c = (float(xs[near].mean()), float(ys[near].mean()))
+            if best_n >= MOVE_MIN_PX:
+                # a whole step from a blend of the estimate and what we saw (neighbours
+                # can pull a centroid; the estimate alone drifts)
+                sx, sy = (ax + best_c[0]) / 2, (ay + best_c[1]) / 2
+                g.avatar = (sx + s * dx, sy + s * dy)
+                return True
+        return self._scrolled(a, b, dx, dy)
+
+    def _scrolled(self, a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> bool:
+        """A camera that follows the avatar: the world shifts the other way, widely."""
+        n, _, _ = forward_matches(a, b, -dx, -dy)
+        return n >= 0.1 * play_area_size(a)
+
+    def _tap_explore(self, gray: np.ndarray, jpeg: bytes, move: tuple[str, ...]) -> Action:
         """Self-avoiding exploration for step-per-press games.
 
-        Dead reckoning: a tap whose effect shows in the play area moved us one cell;
-        one that changed nothing there bumped a wall. Each tap heads for the least
-        visited neighbour (ties: keep going straight). A reply's effect only shows
-        one grid point after the point it lands on, so wait a step before judging."""
+        Dead reckoning: a tap that moved the avatar (see _judge_tap) moved us one cell;
+        one that did not bumped a wall. Each tap heads for the least visited neighbour
+        (ties: keep going straight). A reply's effect only shows one grid point after
+        the point it lands on, so wait a step before judging."""
         g, b, rng = self.g, self.g.brief, self.g.rng
         deltas = GRID_DELTAS[:len(move)] if len(move) == 4 else ((-1, 0), (1, 0))
+        cur_mid = mid_gray(jpeg)
         if g.last_tap is not None:
             if g.turn - g.tap_turn < 2:
                 return Action("skip", {}, {"phase": "play", "kind": "tap-wait"})
-            moved = play_area_px(g.tap_ref, gray)
             d = g.last_tap
-            if moved >= NEW_SCREEN_FRAC * play_area_size(gray):
+            if play_area_px(g.tap_ref, gray) >= NEW_SCREEN_FRAC * play_area_size(gray):
                 self._reset_map()                 # a new level or screen: a fresh map
-            elif moved > STILL_PX:
+            elif self._judge_tap(cur_mid, *deltas[d]):
                 g.pos = (g.pos[0] + deltas[d][0], g.pos[1] + deltas[d][1])
                 g.layout_s = 0.0                  # the game answers our moves: not a menu
             else:
@@ -492,9 +634,11 @@ class Agent:
             return g.visits.get(nxt, 0) + (0.0 if d == g.direction else 0.3) + rng.random() * 0.2
 
         d = min(options, key=cost)
-        g.direction, g.last_tap, g.tap_turn, g.tap_ref = d, d, g.turn, gray
+        g.direction, g.last_tap, g.tap_turn = d, d, g.turn
+        g.tap_ref, g.tap_ref_mid = gray, cur_mid
+        avatar = [round(v * MID_DIV) for v in g.avatar] if g.avatar else None
         return Action("press_key", {"key": move[d], "hold_ms": 60},
-                      {"phase": "play", "kind": "tap", "pos": list(g.pos)})
+                      {"phase": "play", "kind": "tap", "pos": list(g.pos), "avatar": avatar})
 
     # -- play policy ---------------------------------------------------------
     def _play(self, obs: Observation, gray: np.ndarray, change: int,
@@ -529,7 +673,7 @@ class Agent:
 
         # tap games: one step per press, explored as a grid
         if b.taps or self.plan.mode == "taps":
-            return self._tap_explore(gray, move)
+            return self._tap_explore(gray, obs.image, move)
 
         # real-time key games: hold a direction (plus fire) for a short burst
         if g.dir_turns <= 0 or rng.random() < 0.1:
