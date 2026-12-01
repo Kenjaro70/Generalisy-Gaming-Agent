@@ -35,6 +35,8 @@ TICK_S = 0.2
 SMALL = (96, 60)            # analysis resolution (w, h)
 STILL_EPS = 0.6             # mean abs pixel change (0-255) below which a frame counts as still
 STUCK_S = 2.4               # still this long while "playing" -> try to unstick
+LAYOUT_EPS = 2.0            # coarse layout change (0-255) below which the screen "looks the same"
+LAYOUT_STUCK_S = 4.0        # same layout this long (animated menus) -> click buttons
 RESTARTS = ("reload", "relaunch")
 ARROWS = ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight")
 WASD = ("w", "s", "a", "d")
@@ -150,6 +152,49 @@ def salient_points(gray: np.ndarray, w: int, h: int, k: int = 8) -> list[tuple[i
     return out
 
 
+def coarse(gray: np.ndarray) -> np.ndarray:
+    """The screen's layout: 12x6 block means. Small moving sprites barely change it."""
+    gh, gw = 6, 12
+    ch, cw = gray.shape[0] // gh, gray.shape[1] // gw
+    return gray[:gh * ch, :gw * cw].reshape(gh, ch, gw, cw).mean(axis=(1, 3))
+
+
+def find_buttons(jpeg: bytes, k: int = 4) -> list[tuple[int, int]]:
+    """Centres of boxed buttons: two horizontal edge runs with the same x-extent a
+    button's height apart (PLAY / START / OK boxes). Largest first."""
+    img = Image.open(io.BytesIO(jpeg)).convert("L")
+    W, H = img.size
+    gw = min(W, 800)
+    gh = max(2, int(gw * H / W))
+    g = np.asarray(img.resize((gw, gh), Image.BILINEAR), dtype=np.int16)
+    strong = np.abs(np.diff(g, axis=0)) > 30
+    pad = np.zeros((strong.shape[0], 1), dtype=bool)
+    edges = np.diff(np.hstack([pad, strong, pad]).astype(np.int8), axis=1)
+    segs: list[tuple[int, int, int]] = []
+    for r in range(strong.shape[0]):
+        starts = np.flatnonzero(edges[r] == 1)
+        ends = np.flatnonzero(edges[r] == -1)
+        for a, b in zip(starts, ends):
+            if 0.06 * gw <= b - a <= 0.6 * gw:
+                segs.append((r, int(a), int(b)))
+    if len(segs) > 400:                  # a busy screen (text, tiles): not a button screen
+        return []
+    found: list[tuple[int, int, int]] = []
+    for i, (r1, a1, b1) in enumerate(segs):
+        for r2, a2, b2 in segs[i + 1:]:
+            if r2 - r1 > 0.2 * gh:
+                break
+            if r2 - r1 >= 0.025 * gh and abs(a1 - a2) <= 4 and abs(b1 - b2) <= 4:
+                found.append(((b1 - a1) * (r2 - r1), int((a1 + b1) / 2 / gw * W),
+                              int(((r1 + r2) / 2 + 1) / gh * H)))
+    found.sort(reverse=True)
+    pts: list[tuple[int, int]] = []
+    for _, x, y in found:
+        if all(abs(x - px) > W * 0.05 or abs(y - py) > H * 0.05 for px, py in pts):
+            pts.append((clamp(x, W), clamp(y, H)))
+    return pts[:k]
+
+
 def motion_centroid(a: np.ndarray | None, b: np.ndarray | None, w: int, h: int) -> tuple[int, int] | None:
     if a is None or b is None or a.shape != b.shape:
         return None
@@ -197,6 +242,9 @@ class GameState:
     no_effect: int = 0
     click_i: int = 0
     restarts: int = 0
+    layout_ref: np.ndarray | None = None
+    layout_s: float = 0.0
+    layout_limit: float = LAYOUT_STUCK_S
 
 
 class Agent:
@@ -212,12 +260,13 @@ class Agent:
                    .hexdigest()[:8], 16)
         w, h = int(info.get("width", 1600)), int(info.get("height", 1000))
         self.g = GameState(brief=parse_brief(info), rng=random.Random(seed), w=w, h=h)
-        self.plan = Plan()
-        self.g.queue = self._opener()
+        self.plan = Plan()               # the opener is queued on the game's first step
 
-    def _opener(self) -> list[Action]:
+    def _opener(self, jpeg: bytes | None = None) -> list[Action]:
         g = self.g
         acts: list[Action] = []
+        for x, y in (find_buttons(jpeg)[:1] if jpeg else []):
+            acts.append(Action("click", {"x": x, "y": y}))
         if g.brief.click_start or g.brief.mouse_play or g.brief.mouse_aim:
             acts.append(Action("click", {"x": g.w // 2, "y": g.h // 2}))
         for k in g.brief.start_keys[:3]:
@@ -226,18 +275,24 @@ class Agent:
             acts.append(Action("click", {"x": g.w // 2, "y": g.h // 2}))
         return acts
 
-    def _unstick_actions(self, gray: np.ndarray) -> list[Action]:
-        """Restart keys first, then click the high-contrast spots one by one."""
+    def _unstick_actions(self, gray: np.ndarray, jpeg: bytes, keys_too: bool) -> list[Action]:
+        """Click a boxed button if there is one; otherwise high-contrast spots in turn.
+        On a fully frozen screen also press a start/restart key (rotating)."""
         g = self.g
-        keys = list(g.brief.start_keys) + [k for k in ("r", "Space", "Enter") if k not in g.brief.start_keys]
-        pts = salient_points(gray, g.w, g.h, k=6)
         g.unsticks += 1
+        buttons = find_buttons(jpeg)
         acts: list[Action] = []
-        rotate = g.unsticks % max(1, len(pts))
-        pts = pts[rotate:] + pts[:rotate]
-        for x, y in pts[:2]:
+        if buttons:
+            x, y = buttons[(g.unsticks - 1) % len(buttons)]
             acts.append(Action("click", {"x": x, "y": y}))
-        acts.append(Action("press_key", {"key": keys[g.unsticks % len(keys)]}))
+        else:
+            pts = salient_points(gray, g.w, g.h, k=6)
+            rotate = g.unsticks % max(1, len(pts))
+            for x, y in (pts[rotate:] + pts[:rotate])[:2]:
+                acts.append(Action("click", {"x": x, "y": y}))
+        if keys_too or not acts:
+            keys = list(g.brief.start_keys) + [k for k in ("r", "Space", "Enter") if k not in g.brief.start_keys]
+            acts.append(Action("press_key", {"key": keys[g.unsticks % len(keys)]}))
         return acts
 
     # -- main step -----------------------------------------------------------
@@ -248,7 +303,7 @@ class Agent:
             self._new_game(obs)
         elif self.g.restarts < 3 and any(d.get("code") in RESTARTS for d in la.get("dropped", []) or []):
             self.g.restarts += 1
-            self.g.queue = self._opener()
+            self.g.queue = self._opener(obs.image)
             self.g.phase = "start"
         self.last_elapsed = obs.elapsed_s
         g = self.g
@@ -260,6 +315,15 @@ class Agent:
         g.still_s = g.still_s + TICK_S if change < STILL_EPS else 0.0
         mc = motion_centroid(frames[0] if len(frames) == 2 else g.prev, gray, g.w, g.h)
         g.prev = gray
+        layout = coarse(gray)
+        if g.layout_ref is None or diff(g.layout_ref, layout) >= LAYOUT_EPS:
+            if g.layout_ref is not None:
+                g.layout_limit = LAYOUT_STUCK_S       # the screen really changed: be eager again
+            g.layout_ref, g.layout_s = layout, 0.0
+        else:
+            g.layout_s += TICK_S
+        if g.turn == 1:
+            g.queue = self._opener(obs.image)
 
         # 1. queued actions (opener, unstick): one per step, then let them show
         if g.queue:
@@ -271,10 +335,13 @@ class Agent:
             return act
 
         # 2. frozen screen -> menu, dialog or game over: try to get going again
-        if g.still_s >= STUCK_S:
+        frozen = g.still_s >= STUCK_S
+        if frozen or g.layout_s >= g.layout_limit:
             g.phase = "unstick"
-            g.still_s = 0.0
-            g.queue = self._unstick_actions(gray)
+            g.queue = self._unstick_actions(gray, obs.image, keys_too=frozen)
+            g.still_s = g.layout_s = 0.0
+            if not frozen:                        # back off: in-game layouts can be steady too
+                g.layout_limit = min(g.layout_limit * 2, 32.0)
             return self.step_queue()
 
         # 3. a program is still running: let it play on
