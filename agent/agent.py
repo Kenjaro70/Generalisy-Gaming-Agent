@@ -32,8 +32,10 @@ from PIL import Image
 from gga.protocol import Action, Observation, ToolSpec
 
 TICK_S = 0.2
-SMALL = (96, 60)            # analysis resolution (w, h)
-STILL_EPS = 0.6             # mean abs pixel change (0-255) below which a frame counts as still
+SMALL = (160, 100)          # analysis resolution (w, h)
+PIX_EPS = 16                # a pixel "changed" if it moved by more than this (0-255)
+STILL_PX = 2                # at most this many changed pixels: the frame counts as still
+MOVING_PX = 40              # at least this many: clear motion (credits an unstick key)
 STUCK_S = 2.4               # still this long while "playing" -> try to unstick
 LAYOUT_EPS = 2.0            # coarse layout change (0-255) below which the screen "looks the same"
 LAYOUT_STUCK_S = 4.0        # same layout this long (animated menus) -> click buttons
@@ -120,15 +122,24 @@ def parse_brief(info: dict) -> Brief:
 
 # --------------------------------------------------------------------------- vision
 def small_gray(jpeg: bytes) -> np.ndarray:
-    img = Image.open(io.BytesIO(jpeg)).convert("L")
-    img.draft("L", (img.width // 8, img.height // 8))
-    return np.asarray(img.resize(SMALL, Image.BILINEAR), dtype=np.float32)
+    img = Image.open(io.BytesIO(jpeg))
+    img.draft("L", SMALL)            # let the JPEG decoder downscale (must precede decoding)
+    return np.asarray(img.convert("L").resize(SMALL, Image.BILINEAR), dtype=np.float32)
 
 
 def diff(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    """Mean absolute change: how different two images look overall."""
     if a is None or b is None or a.shape != b.shape:
         return 0.0
     return float(np.abs(a - b).mean())
+
+
+def changed_px(a: np.ndarray | None, b: np.ndarray | None) -> int:
+    """How many pixels changed: a small sprite moving one tile still counts, which the
+    mean change of a whole frame would wash out."""
+    if a is None or b is None or a.shape != b.shape:
+        return 0
+    return int((np.abs(a - b) > PIX_EPS).sum())
 
 
 def salient_points(gray: np.ndarray, w: int, h: int, k: int = 8) -> list[tuple[int, int]]:
@@ -161,7 +172,8 @@ def coarse(gray: np.ndarray) -> np.ndarray:
 
 def find_buttons(jpeg: bytes, k: int = 4) -> list[tuple[int, int]]:
     """Centres of boxed buttons: two horizontal edge runs with the same x-extent a
-    button's height apart (PLAY / START / OK boxes). Largest first."""
+    button's height apart (PLAY / START / OK boxes). Order: the full-size buttons
+    top to bottom (menus list PLAY / START first), then smaller boxes by size."""
     img = Image.open(io.BytesIO(jpeg)).convert("L")
     W, H = img.size
     gw = min(W, 800)
@@ -188,11 +200,16 @@ def find_buttons(jpeg: bytes, k: int = 4) -> list[tuple[int, int]]:
                 found.append(((b1 - a1) * (r2 - r1), int((a1 + b1) / 2 / gw * W),
                               int(((r1 + r2) / 2 + 1) / gh * H)))
     found.sort(reverse=True)
-    pts: list[tuple[int, int]] = []
-    for _, x, y in found:
-        if all(abs(x - px) > W * 0.05 or abs(y - py) > H * 0.05 for px, py in pts):
-            pts.append((clamp(x, W), clamp(y, H)))
-    return pts[:k]
+    boxes: list[tuple[int, int, int]] = []            # the largest box per spot
+    for area, x, y in found:
+        if all(abs(x - bx) > W * 0.05 or abs(y - by) > H * 0.05 for _, bx, by in boxes):
+            boxes.append((area, x, y))
+    if not boxes:
+        return []
+    big = boxes[0][0] * 0.5                           # gaps between stacked buttons are thin boxes
+    ordered = sorted((b for b in boxes if b[0] >= big), key=lambda b: b[2]) + \
+        [b for b in boxes if b[0] < big]
+    return [(clamp(x, W), clamp(y, H)) for _, x, y in ordered[:k]]
 
 
 def motion_centroid(a: np.ndarray | None, b: np.ndarray | None, w: int, h: int) -> tuple[int, int] | None:
@@ -245,6 +262,19 @@ class GameState:
     layout_ref: np.ndarray | None = None
     layout_s: float = 0.0
     layout_limit: float = LAYOUT_STUCK_S
+    screen_tries: dict[bytes, int] = field(default_factory=dict)   # unstick attempts per screen
+    good_key: str | None = None      # the key that last got a frozen screen moving
+    key_i: int = 0                   # rotation through start/restart keys
+    pending_key: str | None = None   # an unstick key whose effect we are waiting to see
+    pending_s: float = 0.0
+
+
+KEY_EFFECT_S = 2.4          # motion within this long after an unstick key credits that key
+
+
+def screen_key(layout: np.ndarray) -> bytes:
+    """A coarse, quantized fingerprint of the screen, to count attempts per menu."""
+    return (layout // 24).astype(np.uint8).tobytes()
 
 
 class Agent:
@@ -275,25 +305,61 @@ class Agent:
             acts.append(Action("click", {"x": g.w // 2, "y": g.h // 2}))
         return acts
 
-    def _unstick_actions(self, gray: np.ndarray, jpeg: bytes, keys_too: bool) -> list[Action]:
-        """Click a boxed button if there is one; otherwise high-contrast spots in turn.
-        On a fully frozen screen also press a start/restart key (rotating)."""
+    def _unstick_actions(self, gray: np.ndarray, jpeg: bytes, layout: np.ndarray,
+                         keys_too: bool) -> list[Action]:
+        """Get a menu, dialog or game-over screen moving again.
+
+        A key that restarted the game before is pressed alone first. Otherwise click a
+        boxed button (top first; each new attempt on the same screen tries the next
+        one) or, without buttons, two high-contrast spots; on a fully frozen screen also
+        press a start/restart key: the brief's own first, then the usual ones."""
         g = self.g
         g.unsticks += 1
-        buttons = find_buttons(jpeg)
+        if g.pending_key is not None:            # the last key brought no motion: it failed
+            self._key_failed()
+        if keys_too and g.good_key:
+            g.pending_key, g.pending_s = g.good_key, 0.0
+            return [Action("press_key", {"key": g.good_key})]
+        sk = screen_key(layout)
+        tries = g.screen_tries.get(sk, 0)
+        g.screen_tries[sk] = tries + 1
         acts: list[Action] = []
+        buttons = find_buttons(jpeg)
         if buttons:
-            x, y = buttons[(g.unsticks - 1) % len(buttons)]
+            x, y = buttons[tries % len(buttons)]
             acts.append(Action("click", {"x": x, "y": y}))
         else:
             pts = salient_points(gray, g.w, g.h, k=6)
-            rotate = g.unsticks % max(1, len(pts))
+            rotate = tries % max(1, len(pts))
             for x, y in (pts[rotate:] + pts[:rotate])[:2]:
                 acts.append(Action("click", {"x": x, "y": y}))
-        if keys_too or not acts:
-            keys = list(g.brief.start_keys) + [k for k in ("r", "Space", "Enter") if k not in g.brief.start_keys]
-            acts.append(Action("press_key", {"key": keys[g.unsticks % len(keys)]}))
+        if keys_too:
+            # only on a fully frozen screen: keys pressed while the game moves can reset it.
+            # The brief's start/restart keys, then the common ones; never a guessed "r",
+            # which resets the level in many games
+            keys = list(dict.fromkeys(list(g.brief.start_keys) + ["Space", "Enter"]))
+            key = keys[g.key_i % len(keys)]
+            g.pending_key, g.pending_s = key, 0.0
+            acts.append(Action("press_key", {"key": key}))
         return acts
+
+    def _credit_keys(self, change: int) -> None:
+        """Learn which unstick key restarts this game: clear motion soon after it."""
+        g = self.g
+        if g.pending_key is None:
+            return
+        g.pending_s += TICK_S
+        if change >= MOVING_PX and not g.queue:
+            g.good_key, g.pending_key = g.pending_key, None
+        elif g.pending_s > KEY_EFFECT_S:
+            self._key_failed()
+
+    def _key_failed(self) -> None:
+        g = self.g
+        if g.good_key == g.pending_key:
+            g.good_key = None                     # it stopped working: rotate again
+        g.key_i += 1
+        g.pending_key = None
 
     # -- main step -----------------------------------------------------------
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
@@ -311,8 +377,8 @@ class Agent:
 
         gray = small_gray(obs.image)
         frames = [small_gray(j) for _, j in (obs.frames or [])[-2:]]
-        change = max(diff(g.prev, gray), diff(*frames) if len(frames) == 2 else 0.0)
-        g.still_s = g.still_s + TICK_S if change < STILL_EPS else 0.0
+        change = max(changed_px(g.prev, gray), changed_px(*frames) if len(frames) == 2 else 0)
+        g.still_s = g.still_s + TICK_S if change <= STILL_PX else 0.0
         mc = motion_centroid(frames[0] if len(frames) == 2 else g.prev, gray, g.w, g.h)
         g.prev = gray
         layout = coarse(gray)
@@ -322,27 +388,28 @@ class Agent:
             g.layout_ref, g.layout_s = layout, 0.0
         else:
             g.layout_s += TICK_S
+        self._credit_keys(change)
         if g.turn == 1:
             g.queue = self._opener(obs.image)
 
         # 1. queued actions (opener, unstick): one per step, then let them show
         if g.queue:
-            act = g.queue.pop(0)
-            act.meta = {"phase": g.phase}
-            if not g.queue:
-                g.phase = "play"
-                g.still_s = 0.0
-            return act
+            return self.step_queue()
 
         # 2. frozen screen -> menu, dialog or game over: try to get going again
-        frozen = g.still_s >= STUCK_S
+        # (sooner once we know the key that restarts this game)
+        # (step-by-step games stand still between our moves: never hurry those)
+        quick = g.good_key and not g.brief.taps
+        frozen = g.still_s >= (STUCK_S / 2 if quick else STUCK_S)
         if frozen or g.layout_s >= g.layout_limit:
             g.phase = "unstick"
-            g.queue = self._unstick_actions(gray, obs.image, keys_too=frozen)
+            g.queue = self._unstick_actions(gray, obs.image, layout, keys_too=frozen)
             g.still_s = g.layout_s = 0.0
             if not frozen:                        # back off: in-game layouts can be steady too
                 g.layout_limit = min(g.layout_limit * 2, 32.0)
-            return self.step_queue()
+            if g.queue:
+                return self.step_queue()
+            g.phase = "play"
 
         # 3. a program is still running: let it play on
         if obs.program_left_s > TICK_S * 1.5:
@@ -351,12 +418,17 @@ class Agent:
         return self._play(obs, gray, change, mc)
 
     def step_queue(self) -> Action:
-        act = self.g.queue.pop(0)
-        act.meta = {"phase": self.g.phase}
+        """One queued action per step, so each one's effect shows before the next."""
+        g = self.g
+        act = g.queue.pop(0)
+        act.meta = {"phase": g.phase}
+        if not g.queue:
+            g.phase = "play"
+            g.still_s = 0.0
         return act
 
     # -- play policy ---------------------------------------------------------
-    def _play(self, obs: Observation, gray: np.ndarray, change: float,
+    def _play(self, obs: Observation, gray: np.ndarray, change: int,
               mc: tuple[int, int] | None) -> Action:
         g, b, rng = self.g, self.g.brief, self.g.rng
         move = self.plan.move or b.move
@@ -374,7 +446,8 @@ class Agent:
                 x, y = pts[g.click_i % len(pts)] if pts else (g.w // 2, g.h // 2)
                 x = clamp(x + rng.randint(-20, 20), g.w)
                 y = clamp(y + rng.randint(-20, 20), g.h)
-            button = "right" if b.right_click and rng.random() < 0.25 else "left"
+            # right-click is often a big move (units, the player's base): use it sparingly
+            button = "right" if b.right_click and rng.random() < 0.1 else "left"
             if b.action_keys and rng.random() < 0.3:
                 return Action("sequence", {"steps": [
                     {"x": x, "y": y, "duration_ms": 50},
@@ -387,7 +460,7 @@ class Agent:
 
         # tap games: one step per press; change direction when a step does nothing
         if b.taps or self.plan.mode == "taps":
-            if change < STILL_EPS:
+            if change <= STILL_PX:
                 g.no_effect += 1
             else:
                 g.no_effect = 0

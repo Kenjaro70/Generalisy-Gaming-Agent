@@ -18,6 +18,14 @@ def test_play_button_found():
     assert abs(x - 800) < 40 and abs(y - 625) < 30
 
 
+def test_menu_stack_top_first():
+    # PLAY, SETTINGS, CREDITS: equal boxes; PLAY (top) must come first, gaps excluded
+    pts = find_buttons(frame("cavebots_menu.jpg"))
+    assert [abs(x - 800) < 40 for x, _ in pts] == [True] * len(pts)
+    ys = [y for _, y in pts]
+    assert 300 < ys[0] < 380 and 420 < ys[1] < 500 and 540 < ys[2] < 620, ys
+
+
 def test_no_buttons_in_gameplay():
     assert find_buttons(frame("blarglike_play.jpg")) == []
 
