@@ -1,0 +1,360 @@
+"""Generalist Gaming Agent: fast reflex layer (CPU only, no model).
+
+One Agent plays every game. Each step must answer quickly (the game runs at
+20 fps with a decision point every 200 ms), so this layer only uses cheap
+signals:
+
+* the text brief (obs.info description/controls) -> which keys and mouse
+  actions the game uses, whether movement is tap-per-step, how to start;
+* frame differences -> is the game moving, did our input change anything,
+  are we stuck on a menu / game-over screen;
+* local contrast -> candidate spots to click (buttons, units, cells).
+
+Policy: an opener tries the start actions, then a play loop holds movement /
+fire inputs as short `sequence` programs (replying `skip` while they run),
+and an unstick routine cycles restart keys and clicks whenever the screen has
+been frozen for a while.
+
+A slower planner (e.g. a VLM on the Kaggle GPU) can steer it later through
+`Agent.plan` (see `Plan`); without one the reflex layer plays alone.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import random
+import re
+from dataclasses import dataclass, field
+
+import numpy as np
+from PIL import Image
+
+from gga.protocol import Action, Observation, ToolSpec
+
+TICK_S = 0.2
+SMALL = (96, 60)            # analysis resolution (w, h)
+STILL_EPS = 0.6             # mean abs pixel change (0-255) below which a frame counts as still
+STUCK_S = 2.4               # still this long while "playing" -> try to unstick
+RESTARTS = ("reload", "relaunch")
+ARROWS = ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight")
+WASD = ("w", "s", "a", "d")
+
+
+# --------------------------------------------------------------------------- brief parsing
+@dataclass
+class Brief:
+    move: tuple[str, ...] = ()          # up, down, left, right keys
+    action_keys: tuple[str, ...] = ()   # other keys the brief names (fire, jump, build...)
+    start_keys: tuple[str, ...] = ()    # keys that start / restart the game
+    click_start: bool = False           # "click Play" / "click to start"
+    mouse_aim: bool = False             # aim with the pointer
+    mouse_hold_fire: bool = False       # hold the left button to fire
+    mouse_play: bool = False            # the game is played by clicking
+    right_click: bool = False
+    taps: bool = False                  # one step per key press (grid / turn-based)
+    jump_keys: tuple[str, ...] = ()
+
+
+_KEY_WORDS = {
+    "space": "Space", "spacebar": "Space", "enter": "Enter", "return": "Enter",
+    "shift": "Shift", "escape": "Escape", "esc": "Escape", "tab": "Tab",
+    "ctrl": "Control", "control": "Control",
+}
+
+
+def parse_brief(info: dict) -> Brief:
+    text = f"{info.get('description', '')} {info.get('controls', '')}"
+    low = text.lower()
+    b = Brief()
+    move: list[str] = []
+    if "arrow" in low:
+        move = list(ARROWS)
+    elif "wasd" in low:
+        move = list(WASD)
+    # "left and right arrows" style briefs: keep only the axes mentioned
+    if move and re.search(r"(left|right)( and| or|/)( the)? (left|right) arrow", low) \
+            and not re.search(r"\bup\b|\bdown\b", low):
+        move = move[2:]
+    b.move = tuple(move)
+
+    keys: list[str] = []
+    for word, name in _KEY_WORDS.items():
+        if re.search(rf"\b{word}\b", low):
+            keys.append(name)
+    # single letters/digits named as keys: "press Q", "Q, W, E or R", "'R'", "the X key"
+    for m in re.finditer(r"(?:press(?:ing)?|hit|key|keys|tap|hold)\s+((?:'?[A-Z0-9]'?(?:,\s*|\s+or\s+|\s+and\s+|/)?)+)", text):
+        keys += re.findall(r"\b([A-Z0-9])\b", m.group(1))
+    keys += re.findall(r"'([A-Z0-9])'", text)
+    keys += re.findall(r"\b([A-Z0-9]) key\b", text)
+    seen: list[str] = []
+    for k in keys:
+        k = k.lower() if len(k) == 1 else k
+        if k not in seen and k not in b.move and k.upper() not in "WASD" * bool(b.move == WASD):
+            seen.append(k)
+    b.action_keys = tuple(seen[:6])
+
+    starts: list[str] = []
+    for m in re.finditer(r"press(?:ing)?\s+(\w+|'.')\s+(?:to|again)\s+(?:start|begin|restart|play|retry|continue)", low):
+        k = m.group(1).strip("'")
+        starts.append(_KEY_WORDS.get(k, k if len(k) == 1 else None) or "Space")
+    if "any key" in low:
+        starts.append("Space")
+    b.start_keys = tuple(dict.fromkeys(starts + ["Space", "Enter"]))
+    # keys that (re)start the game are not gameplay keys: pressing them mid-run may reset it
+    b.action_keys = tuple(k for k in b.action_keys if k not in starts)
+    # arrows that only scroll the camera: the game is played with the mouse
+    if b.move and re.search(r"(arrow|wasd)[\w ]{0,12}\bscroll", low):
+        b.move = ()
+    b.click_start = bool(re.search(r"click (the )?(play|start|new game|ok|begin|continue)|click to (start|play|begin)", low))
+    b.mouse_aim = bool(re.search(r"\baim\b|mouse to (aim|look|steer|move)|move the mouse", low))
+    b.mouse_hold_fire = bool(re.search(r"hold (down )?the (left )?(mouse|button)", low))
+    b.right_click = "right-click" in low or "right click" in low
+    b.mouse_play = bool(re.search(r"\bclick|\bdrag|\btap\b|mouse", low)) and not b.move
+    b.taps = bool(re.search(r"per press|one (grid )?(step|square|tile|cell) per|turn-based|grid step", low))
+    b.jump_keys = tuple(k for k in ("Space", "ArrowUp", "w", "z", "x") if
+                        re.search(rf"{'space' if k == 'Space' else re.escape(k.lower())}\W+(to )?jump", low))
+    return b
+
+
+# --------------------------------------------------------------------------- vision
+def small_gray(jpeg: bytes) -> np.ndarray:
+    img = Image.open(io.BytesIO(jpeg)).convert("L")
+    img.draft("L", (img.width // 8, img.height // 8))
+    return np.asarray(img.resize(SMALL, Image.BILINEAR), dtype=np.float32)
+
+
+def diff(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    if a is None or b is None or a.shape != b.shape:
+        return 0.0
+    return float(np.abs(a - b).mean())
+
+
+def salient_points(gray: np.ndarray, w: int, h: int, k: int = 8) -> list[tuple[int, int]]:
+    """Centres of the highest-contrast cells (buttons, text, units), strongest first."""
+    gh, gw = 10, 16
+    ch, cw = gray.shape[0] // gh, gray.shape[1] // gw
+    cells = gray[:gh * ch, :gw * cw].reshape(gh, ch, gw, cw).std(axis=(1, 3))
+    order = np.argsort(cells, axis=None)[::-1]
+    out: list[tuple[int, int]] = []
+    taken: set[tuple[int, int]] = set()
+    for idx in order:
+        r, c = divmod(int(idx), gw)
+        if cells[r, c] < 8 or any(abs(r - r2) <= 1 and abs(c - c2) <= 1 for r2, c2 in taken):
+            continue
+        taken.add((r, c))
+        x = int((c + 0.5) / gw * w)
+        y = int((r + 0.5) / gh * h)
+        out.append((clamp(x, w), clamp(y, h)))
+        if len(out) >= k:
+            break
+    return out
+
+
+def motion_centroid(a: np.ndarray | None, b: np.ndarray | None, w: int, h: int) -> tuple[int, int] | None:
+    if a is None or b is None or a.shape != b.shape:
+        return None
+    d = np.abs(a - b)
+    if d.max() < 20:
+        return None
+    ys, xs = np.nonzero(d >= max(20, d.max() * 0.5))
+    if not len(xs):
+        return None
+    x = int(xs.mean() / SMALL[0] * w)
+    y = int(ys.mean() / SMALL[1] * h)
+    return clamp(x, w), clamp(y, h)
+
+
+def clamp(v: int, size: int) -> int:
+    m = max(8, int(size * 0.04))        # stay off the edges (edge-scrolling cameras)
+    return max(m, min(size - 1 - m, v))
+
+
+# --------------------------------------------------------------------------- planner hook
+@dataclass
+class Plan:
+    """What a slow planner may set; the reflex layer reads it every step."""
+    move: tuple[str, ...] | None = None      # direction keys to prefer
+    hold: tuple[str, ...] = ()               # keys to keep held (fire, run)
+    click: tuple[int, int] | None = None     # a target to click next
+    mode: str | None = None                  # "keys" | "mouse" | "taps"
+
+
+# --------------------------------------------------------------------------- the agent
+@dataclass
+class GameState:
+    brief: Brief
+    rng: random.Random
+    w: int
+    h: int
+    turn: int = 0
+    phase: str = "start"
+    queue: list[Action] = field(default_factory=list)
+    prev: np.ndarray | None = None
+    still_s: float = 0.0
+    unsticks: int = 0
+    direction: int = 0
+    dir_turns: int = 0
+    no_effect: int = 0
+    click_i: int = 0
+    restarts: int = 0
+
+
+class Agent:
+    def __init__(self) -> None:
+        self.g: GameState | None = None
+        self.last_elapsed = float("inf")
+        self.plan = Plan()
+
+    # -- bookkeeping ---------------------------------------------------------
+    def _new_game(self, obs: Observation) -> None:
+        info = obs.info or {}
+        seed = int(hashlib.sha256((info.get("description", "") + info.get("controls", "")).encode())
+                   .hexdigest()[:8], 16)
+        w, h = int(info.get("width", 1600)), int(info.get("height", 1000))
+        self.g = GameState(brief=parse_brief(info), rng=random.Random(seed), w=w, h=h)
+        self.plan = Plan()
+        self.g.queue = self._opener()
+
+    def _opener(self) -> list[Action]:
+        g = self.g
+        acts: list[Action] = []
+        if g.brief.click_start or g.brief.mouse_play or g.brief.mouse_aim:
+            acts.append(Action("click", {"x": g.w // 2, "y": g.h // 2}))
+        for k in g.brief.start_keys[:3]:
+            acts.append(Action("press_key", {"key": k}))
+        if not (g.brief.click_start or g.brief.mouse_play):
+            acts.append(Action("click", {"x": g.w // 2, "y": g.h // 2}))
+        return acts
+
+    def _unstick_actions(self, gray: np.ndarray) -> list[Action]:
+        """Restart keys first, then click the high-contrast spots one by one."""
+        g = self.g
+        keys = list(g.brief.start_keys) + [k for k in ("r", "Space", "Enter") if k not in g.brief.start_keys]
+        pts = salient_points(gray, g.w, g.h, k=6)
+        g.unsticks += 1
+        acts: list[Action] = []
+        rotate = g.unsticks % max(1, len(pts))
+        pts = pts[rotate:] + pts[:rotate]
+        for x, y in pts[:2]:
+            acts.append(Action("click", {"x": x, "y": y}))
+        acts.append(Action("press_key", {"key": keys[g.unsticks % len(keys)]}))
+        return acts
+
+    # -- main step -----------------------------------------------------------
+    def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
+        la = obs.last_action or {}
+        if self.g is None or obs.elapsed_s < self.last_elapsed or (
+                obs.elapsed_s == self.last_elapsed and not la):
+            self._new_game(obs)
+        elif self.g.restarts < 3 and any(d.get("code") in RESTARTS for d in la.get("dropped", []) or []):
+            self.g.restarts += 1
+            self.g.queue = self._opener()
+            self.g.phase = "start"
+        self.last_elapsed = obs.elapsed_s
+        g = self.g
+        g.turn += 1
+
+        gray = small_gray(obs.image)
+        frames = [small_gray(j) for _, j in (obs.frames or [])[-2:]]
+        change = max(diff(g.prev, gray), diff(*frames) if len(frames) == 2 else 0.0)
+        g.still_s = g.still_s + TICK_S if change < STILL_EPS else 0.0
+        mc = motion_centroid(frames[0] if len(frames) == 2 else g.prev, gray, g.w, g.h)
+        g.prev = gray
+
+        # 1. queued actions (opener, unstick): one per step, then let them show
+        if g.queue:
+            act = g.queue.pop(0)
+            act.meta = {"phase": g.phase}
+            if not g.queue:
+                g.phase = "play"
+                g.still_s = 0.0
+            return act
+
+        # 2. frozen screen -> menu, dialog or game over: try to get going again
+        if g.still_s >= STUCK_S:
+            g.phase = "unstick"
+            g.still_s = 0.0
+            g.queue = self._unstick_actions(gray)
+            return self.step_queue()
+
+        # 3. a program is still running: let it play on
+        if obs.program_left_s > TICK_S * 1.5:
+            return Action("skip", {}, {"phase": "play"})
+
+        return self._play(obs, gray, change, mc)
+
+    def step_queue(self) -> Action:
+        act = self.g.queue.pop(0)
+        act.meta = {"phase": self.g.phase}
+        return act
+
+    # -- play policy ---------------------------------------------------------
+    def _play(self, obs: Observation, gray: np.ndarray, change: float,
+              mc: tuple[int, int] | None) -> Action:
+        g, b, rng = self.g, self.g.brief, self.g.rng
+        move = self.plan.move or b.move
+
+        # pure mouse games: click around the interesting parts of the screen
+        if not move and (b.mouse_play or b.click_start or self.plan.mode == "mouse"):
+            if self.plan.click:
+                x, y = self.plan.click
+                self.plan.click = None
+            else:
+                pts = salient_points(gray, g.w, g.h, k=10)
+                if mc and rng.random() < 0.4:
+                    pts.insert(0, mc)
+                g.click_i += 1
+                x, y = pts[g.click_i % len(pts)] if pts else (g.w // 2, g.h // 2)
+                x = clamp(x + rng.randint(-20, 20), g.w)
+                y = clamp(y + rng.randint(-20, 20), g.h)
+            button = "right" if b.right_click and rng.random() < 0.25 else "left"
+            if b.action_keys and rng.random() < 0.3:
+                return Action("sequence", {"steps": [
+                    {"x": x, "y": y, "duration_ms": 50},
+                    {"keys": [rng.choice(b.action_keys)], "x": x, "y": y, "duration_ms": 100},
+                    {"keys": [], "duration_ms": 100}]}, {"phase": "play", "kind": "hover-key"})
+            return Action("click", {"x": x, "y": y, "button": button}, {"phase": "play", "kind": "click"})
+
+        if not move:
+            move = ARROWS
+
+        # tap games: one step per press; change direction when a step does nothing
+        if b.taps or self.plan.mode == "taps":
+            if change < STILL_EPS:
+                g.no_effect += 1
+            else:
+                g.no_effect = 0
+            if g.no_effect >= 1 or g.dir_turns <= 0 or rng.random() < 0.15:
+                g.direction = rng.randrange(len(move))
+                g.dir_turns = rng.randint(3, 8)
+                g.no_effect = 0
+            g.dir_turns -= 1
+            key = move[g.direction]
+            if b.action_keys and rng.random() < 0.05:
+                key = rng.choice(b.action_keys)
+            return Action("press_key", {"key": key, "hold_ms": 60}, {"phase": "play", "kind": "tap"})
+
+        # real-time key games: hold a direction (plus fire) for a short burst
+        if g.dir_turns <= 0 or rng.random() < 0.1:
+            g.direction = rng.randrange(len(move))
+            g.dir_turns = rng.randint(2, 6)
+        g.dir_turns -= 1
+        keys = [move[g.direction]]
+        if len(move) == 4 and rng.random() < 0.3:          # diagonals now and then
+            perp = (2, 3) if g.direction < 2 else (0, 1)
+            keys.append(move[rng.choice(perp)])
+        keys += list(self.plan.hold)
+        fire = [k for k in b.action_keys if k not in keys][:2]
+        jump = list(b.jump_keys)
+        step: dict = {"duration_ms": int(rng.choice((300, 500, 800)))}
+        if jump and rng.random() < 0.35:
+            keys.append(jump[0])
+        elif fire and rng.random() < 0.6:
+            keys.append(fire[0])
+        step["keys"] = list(dict.fromkeys(keys))[:8]
+        if b.mouse_aim or b.mouse_hold_fire:
+            target = mc or (salient_points(gray, g.w, g.h, k=3) or [(g.w // 2, g.h // 2)])[0]
+            step["x"], step["y"] = target
+            if b.mouse_hold_fire:
+                step["buttons"] = ["left"]
+        return Action("sequence", {"steps": [step]}, {"phase": "play", "kind": "hold"})
