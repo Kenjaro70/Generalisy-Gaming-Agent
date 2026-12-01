@@ -71,24 +71,35 @@ from pathlib import Path
 
 harness = next(Path('/kaggle/input').rglob('gga/protocol.py')).parents[1]
 kit = next(Path('/kaggle/input').rglob('kit/wheels')).parent
-sys.path.insert(0, str(harness))
-os.environ.setdefault('GGA_ROOT', str(harness))
 subprocess.run(f'pip install -q --no-index --find-links {kit}/wheels compressed-tensors', shell=True, check=True)
 
 # The test games below need Chromium; the competition rerun plays its games elsewhere.
 TEST_PLAY = not os.getenv('KAGGLE_IS_COMPETITION_RERUN')
 if TEST_PLAY:
+    # The dataset ships no score readers: test games use a copy of the harness package with
+    # ours (local_readers/ in the repository); the game files themselves are linked, not copied.
+    import shutil
+    local = Path('/tmp/gga_local')
+    if not local.exists():
+        shutil.copytree(harness / 'gga', local / 'gga')
+        for name in ('assets', 'games.json'):
+            (local / name).symlink_to(harness / name)
+        for name, src in READERS.items():
+            (local / 'gga' / 'readers' / name).write_text(src)
+    harness = local
     subprocess.run(f'cp -r {kit}/browsers /tmp && chmod -R +x /tmp/browsers'
                    f' && dpkg -i {kit}/debs/*.deb > /dev/null 2>&1', shell=True)
     subprocess.run(f'pip install -q --no-index --find-links {kit}/wheels playwright', shell=True, check=True)
     subprocess.Popen(['Xvfb', ':99', '-screen', '0', '1920x1080x24'],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.environ.update(GGA_SEED='0', DISPLAY=':99', PLAYWRIGHT_BROWSERS_PATH='/tmp/browsers')
+sys.path.insert(0, str(harness))
+os.environ.setdefault('GGA_ROOT', str(harness))
 print('harness:', harness)
 """
 
 GEMMA_TEST = """
-# Outside the competition rerun: play two sample games with the planner and report what it did.
+# Outside the competition rerun: each scored sample game with and without the planner.
 if TEST_PLAY:
     import importlib.util, statistics, time
     sys.path.insert(0, '/kaggle/working')
@@ -97,34 +108,52 @@ if TEST_PLAY:
     from gga.game import Game
 
     t = time.time()
-    agent = mod.Agent()                      # loads Gemma (once per process; the server reuses it)
-    print(f'agent ready in {time.time() - t:.0f} s, planner: {agent.planner is not None}')
-    for name, seconds in [('blarglike', 60), ('asteroid_capitalist', 60)]:
-        game = Game(name, video_dir='/kaggle/working')
+    with_model = mod.Agent()                 # loads Gemma (once per process; the server reuses it)
+    print(f'agent ready in {time.time() - t:.0f} s, planner: {with_model.planner is not None}')
+    reflex = mod.Agent()
+    reflex.planner = None
+
+    def play(agent, name, seconds):
+        game = Game(name)
         game.initialize({'minutes': seconds / 60})
         tools = game.tools()
-        seen, last_at, steps, slow, step_s = [], None, 0, 0, []
+        seen, last_at, step_s = [], None, []
         while not game.is_terminal():
             obs = game.get_observation()
             t = time.time()
             act = agent.step(obs, tools)
             step_s.append(time.time() - t)
             game.handle_tool(act.tool, act.params)
-            steps += 1
             adv = agent.planner.latest()[0] if agent.planner else None
             if adv and adv.at != last_at:
                 last_at = adv.at
-                seen.append((round(obs.elapsed_s, 1), adv.screen, adv.click, adv.goal, adv.keys,
-                             adv.note, round(adv.seconds, 2)))
+                seen.append((round(obs.elapsed_s, 1), adv.screen, adv.click, adv.goal, adv.note,
+                             round(adv.seconds, 2)))
         game.stop()
-        p = agent.planner
-        print(f'{name}: {steps} steps, step time median {1000 * statistics.median(step_s):.1f} ms, '
-              f'max {1000 * max(step_s):.0f} ms; planner calls {p.calls if p else 0}, '
-              f'unparsed {p.failures if p else 0}; model seconds median '
-              f'{statistics.median([a[-1] for a in seen]) if seen else None}')
-        for a in seen[:20]:
-            print('   ', a)
+        return game.get_score(), game.best_value, step_s, seen
+
+    rows = []
+    for name in ('off_line', 'asteroid_capitalist', 'blarglike'):
+        for label, agent in (('reflex', reflex), ('gemma', with_model)):
+            score, raw, step_s, seen = play(agent, name, TEST_SECONDS)
+            rows.append((name, label, score, raw))
+            print(f'{name:20} {label:7} score {score} (raw {raw}); step median '
+                  f'{1000 * statistics.median(step_s):.1f} ms, max {1000 * max(step_s):.0f} ms'
+                  + (f'; {len(seen)} pieces of advice, model median '
+                     f'{statistics.median([a[-1] for a in seen]):.2f} s' if seen else ''))
+            for a in seen[:6]:
+                print('      ', a)
+    print()
+    for name in ('off_line', 'asteroid_capitalist', 'blarglike'):
+        r = {label: score for n, label, score, _ in rows if n == name}
+        print(f'{name:20} reflex {r.get(\'reflex\')}  gemma {r.get(\'gemma\')}')
 """
+
+
+def readers_cell() -> str:
+    """READERS: our score reader sources, as a dict for the setup cell."""
+    files = {p.name: p.read_text() for p in sorted((ROOT / "local_readers").glob("*.py"))}
+    return f"READERS = {files!r}\nTEST_SECONDS = 60\n"
 
 
 def build(gemma: bool) -> None:
@@ -141,7 +170,7 @@ the brief and the screen and advises what to click and where to head; no step ev
 Outside the competition rerun, the test cell plays two sample games and prints Gemma's advice and timings.
 Source: `agent/` in the project repository; this notebook is generated by `scripts/build_notebook.py --gemma`.
 """),
-            code(GEMMA_SETUP),
+            code(readers_cell() + GEMMA_SETUP),
             code("%%writefile /kaggle/working/planner.py\n" + (ROOT / "agent" / "planner.py").read_text()),
             code("%%writefile /kaggle/working/agent.py\n" + agent_src),
             code(GEMMA_TEST),

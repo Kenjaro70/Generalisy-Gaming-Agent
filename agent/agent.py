@@ -800,7 +800,9 @@ class Agent:
             keys.append(fire[0])
         step["keys"] = list(dict.fromkeys(keys))[:8]
         if b.mouse_aim or b.mouse_hold_fire:
-            target = mc or (salient_points(gray, g.w, g.h, k=3) or [(g.w // 2, g.h // 2)])[0]
+            # aim at the planner's target while its advice is fresh, else at what moves
+            target = self.plan.goal or mc or (salient_points(gray, g.w, g.h, k=3)
+                                               or [(g.w // 2, g.h // 2)])[0]
             step["x"], step["y"] = target
             if b.mouse_hold_fire:
                 step["buttons"] = ["left"]
