@@ -75,3 +75,18 @@ The current agent is the fast "reflex" layer of a planned two-speed agent:
 
 The next layer is a vision-language model planner on the Kaggle GPU that steers the
 reflex layer through `Agent.plan` and never blocks a step.
+
+## Local results
+
+Each sample game was played for 2 minutes (`scripts/play.sh all 2`) on a 4-CPU machine with
+no GPU. Scores are 0–1 against the human baseline.
+
+| Game | Organizers' template | Agent v1 | Agent v2 |
+|---|---|---|---|
+| asteroid_capitalist | 0.000 (never leaves the menu) | 0.179 | 0.247 |
+| off_line | 0.004 | 0.041 | 0.060 |
+| blarglike | 0.000 | 0.003 | 0.003 |
+| cavebots | not scored | not scored (opened Settings) | not scored (in the battle) |
+
+Local builds are not seeded, so scores vary between runs. A full game lasts 10 minutes,
+so these 2-minute scores understate a full run on the games that accumulate score.
