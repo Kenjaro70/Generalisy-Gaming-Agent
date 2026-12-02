@@ -95,6 +95,21 @@ The current agent is the fast "reflex" layer of a planned two-speed agent:
 The next layer is a vision-language model planner on the Kaggle GPU that steers the
 reflex layer through `Agent.plan` and never blocks a step.
 
+## Kaggle submissions
+
+| Date | Notebook | Agent | Public score | Rank |
+|---|---|---|---|---|
+| 2026-12-01 | `kennethroth/gga-agent` v1 | Reflex v3, CPU only, no model | **0.045** | 883 of 1019 |
+
+For comparison: the top public score was 0.588, and the median team was at 0.187. The
+official starters scored 0.093 (Gemma acting directly) and 0.058 (decision model).
+
+The public score is the mean over 16 games, 4 of them the sample games. Our local runs put
+the sample games at roughly 0.3 combined. That leaves about 0.03 per hidden game, so the
+rule-based agent alone barely registers on unseen games. The Gemma starter, which has the
+model choose every action, does about twice as well overall. Understanding the game
+matters more on hidden games than fast reflexes.
+
 ## Local results
 
 Each sample game was played for 2 minutes (`scripts/play.sh all 2`) on a 4-CPU machine with
