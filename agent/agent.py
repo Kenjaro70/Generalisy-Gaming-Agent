@@ -667,12 +667,12 @@ class Agent:
         for r in (max(s // 2, 4), max(s, 6)):
             if not ((np.abs(xs_all - ax) <= r) & (np.abs(ys_all - ay) <= r)).sum():
                 continue
-            best_n, best_k, best_c = 0, 0, (ax, ay)
+            best_n, best_c = 0, (ax, ay)
             for k in range(max(1, s // 3), s + 3):
                 ys, xs = np.nonzero(shifted_match(a, b, changed, dx, dy, k))
                 near = (np.abs(xs - ax) <= r) & (np.abs(ys - ay) <= r)
                 if near.sum() > best_n:
-                    best_n, best_k = int(near.sum()), k
+                    best_n = int(near.sum())
                     best_c = (float(xs[near].mean()), float(ys[near].mean()))
             if best_n >= MOVE_MIN_PX:
                 # a whole step from a blend of the estimate and what we saw (neighbours

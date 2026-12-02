@@ -55,6 +55,31 @@ What local scores cover:
   `steps.jsonl`). The screen recording runs on wall-clock time, so frames cut from it
   don't line up with game time on a slow machine.
 
+## CI
+
+`.github/workflows/tests.yml` runs on every pull request and on pushes to `main`:
+
+1. **Lint:** `pyflakes` catches undefined names, unused variables and broken imports.
+2. **Harness:** `scripts/fetch_harness.sh` downloads just the harness files the tests
+   import (about 55 KB), using the `KAGGLE_API_TOKEN` repository secret. Add it under
+   Settings → Secrets and variables → Actions. The token's account must have accepted
+   the competition rules.
+3. **Unit tests:** `tests/test_vision.py`, `tests/test_agent.py` and `tests/test_planner.py`.
+4. **Notebooks:** it rebuilds both submission notebooks, checks that every cell compiles,
+   and fails if the committed notebooks are out of date with `agent/`. The notebook is
+   what Kaggle runs, so a stale one would submit old code.
+
+Full game runs (`scripts/play.sh`) stay manual: they need Chromium and take minutes per game.
+
+To run the same checks locally:
+
+```bash
+.venv/bin/pyflakes agent scripts tests local_readers tools
+for t in tests/test_*.py; do .venv/bin/python $t; done
+python scripts/build_notebook.py && python scripts/build_notebook.py --gemma
+python tests/check_notebooks.py && git diff --exit-code notebooks/
+```
+
 ## Submit
 
 ```bash
@@ -94,6 +119,21 @@ The current agent is the fast "reflex" layer of a planned two-speed agent:
 
 The next layer is a vision-language model planner on the Kaggle GPU that steers the
 reflex layer through `Agent.plan` and never blocks a step.
+
+## Kaggle submissions
+
+| Date | Notebook | Agent | Public score | Rank |
+|---|---|---|---|---|
+| 2026-12-01 | `kennethroth/gga-agent` v1 | Reflex v3, CPU only, no model | **0.045** | 883 of 1019 |
+
+For comparison: the top public score was 0.588, and the median team was at 0.187. The
+official starters scored 0.093 (Gemma acting directly) and 0.058 (decision model).
+
+The public score is the mean over 16 games, 4 of them the sample games. Our local runs put
+the sample games at roughly 0.3 combined. That leaves about 0.03 per hidden game, so the
+rule-based agent alone barely registers on unseen games. The Gemma starter, which has the
+model choose every action, does about twice as well overall. Understanding the game
+matters more on hidden games than fast reflexes.
 
 ## Local results
 
