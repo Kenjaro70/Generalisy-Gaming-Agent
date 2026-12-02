@@ -55,6 +55,31 @@ What local scores cover:
   `steps.jsonl`). The screen recording runs on wall-clock time, so frames cut from it
   don't line up with game time on a slow machine.
 
+## CI
+
+`.github/workflows/tests.yml` runs on every pull request and on pushes to `main`:
+
+1. **Lint:** `pyflakes` catches undefined names, unused variables and broken imports.
+2. **Harness:** `scripts/fetch_harness.sh` downloads just the harness files the tests
+   import (about 55 KB), using the `KAGGLE_API_TOKEN` repository secret. Add it under
+   Settings → Secrets and variables → Actions. The token's account must have accepted
+   the competition rules.
+3. **Unit tests:** `tests/test_vision.py`, `tests/test_agent.py` and `tests/test_planner.py`.
+4. **Notebooks:** it rebuilds both submission notebooks, checks that every cell compiles,
+   and fails if the committed notebooks are out of date with `agent/`. The notebook is
+   what Kaggle runs, so a stale one would submit old code.
+
+Full game runs (`scripts/play.sh`) stay manual: they need Chromium and take minutes per game.
+
+To run the same checks locally:
+
+```bash
+.venv/bin/pyflakes agent scripts tests local_readers tools
+for t in tests/test_*.py; do .venv/bin/python $t; done
+python scripts/build_notebook.py && python scripts/build_notebook.py --gemma
+python tests/check_notebooks.py && git diff --exit-code notebooks/
+```
+
 ## Submit
 
 ```bash
